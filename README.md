@@ -2,7 +2,7 @@
 
 Final project for ACCT 3112 (Accounting Data Management and Analytics), HKU Business School.
 
-**Live report:** https://anum0107.github.io/corporate-innovation-and-stock-returns/
+**Live report:** https://anum0107.github.io/anum0107.github.io-corporate-innovation-and-stock-returns-/ 
 
 ## Research question
 
