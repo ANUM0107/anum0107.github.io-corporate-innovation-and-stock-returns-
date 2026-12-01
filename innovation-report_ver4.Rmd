@@ -1,0 +1,1078 @@
+---
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: false
+    number_sections: true
+    fig_caption: true
+fontsize: 11pt
+papersize: a4
+geometry: margin=1in
+linkcolor: black
+urlcolor: blue
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \usepackage{setspace}
+  - \usepackage{needspace}
+  - \usepackage{fancyhdr}
+  - \pagestyle{fancy}
+  - \fancyhf{}
+  - \fancyfoot[C]{\thepage}
+  - \renewcommand{\headrulewidth}{0pt}
+  - \usepackage{titlesec}
+  - \newcommand{\sectionbreak}{\clearpage}
+  - \usepackage{threeparttable}
+  - \renewcommand{\TPTminimum}{\textwidth}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 6.5, fig.height = 3.6, fig.align = "center")
+library(dplyr)       # data cleaning: filter, mutate, group_by, summarise, joins
+library(tidyr)       # reshaping tables (pivot_longer / pivot_wider)
+library(lubridate)   # dates: year(), month(), floor_date()
+library(ggplot2)     # charts
+library(knitr)       # kable() tables
+library(kableExtra)  # nicer tables in the PDF
+library(sandwich)    # robust standard errors (Newey-West, clustered)
+library(lmtest)      # coeftest() to show coefficients with those errors
+
+theme_set(theme_minimal(base_size = 10))
+simulated <- file.exists("data/SIMULATED")   # TRUE only for the test data
+```
+
+```{r sim-warning, results='asis'}
+if (simulated) cat("\\begin{center}\\fbox{\\textbf{TEST VERSION: these numbers come from SIMULATED data, not WRDS.}}\\end{center}\n")
+```
+
+```{r load}
+# Files saved by 01-download-wrds.R
+pat_fy   <- read.csv("data/patents_firm_year.csv",
+                     colClasses = c(gvkey = "character", n_patents = "numeric"))
+cites_fy <- read.csv("data/cites_firm_year.csv",
+                     colClasses = c(gvkey = "character", n_cites = "numeric"))
+funda    <- readRDS("data/comp_funda.rds")
+company  <- readRDS("data/comp_company.rds")
+msf      <- readRDS("data/crsp_msf.rds")
+msenames <- readRDS("data/crsp_msenames.rds")
+delist   <- readRDS("data/crsp_msedelist.rds")
+ccm      <- readRDS("data/ccm_link.rds")
+nyse_bp  <- readRDS("data/nyse_breakpoints.rds")
+ff5      <- readRDS("data/ff5_monthly.rds")
+ffmom    <- readRDS("data/ff_mom_monthly.rds")
+
+FORM_YEARS <- 2012:2020      # June of these years; uses patents granted 2011-2019
+
+# gvkeys are 6-character codes with leading zeros ("001690" = Apple).
+# Write them the same way in every table before merging.
+pad_gvkey <- function(x) sprintf("%06d", as.integer(x))
+pat_fy$gvkey   <- pad_gvkey(pat_fy$gvkey)
+cites_fy$gvkey <- pad_gvkey(cites_fy$gvkey)
+funda$gvkey    <- pad_gvkey(funda$gvkey)
+company$gvkey  <- pad_gvkey(company$gvkey)
+ccm$gvkey      <- pad_gvkey(ccm$gvkey)
+
+WIN <- function(x, p = 0.01) {         # winsorise: cap extreme values at 1% / 99%
+  q <- quantile(x, c(p, 1 - p), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+```
+
+```{r crsp}
+# ---- CRSP monthly returns -----------------------------------------------
+# 1. Delisting returns: in the month a firm leaves the exchange, its return
+#    is combined with the delisting return so failures are not lost. When
+#    CRSP has no delisting return for a performance-related delisting
+#    (codes 500-599), we use -30% (Shumway 1997).
+delist_m <- delist %>%
+  mutate(ym = floor_date(as.Date(dlstdt), "month"),
+         dlret = ifelse(is.na(dlret) & dlstcd >= 500 & dlstcd <= 599, -0.30, dlret)) %>%
+  select(permno, ym, dlret)
+
+crsp <- msf %>%
+  mutate(date = as.Date(date), ym = floor_date(date, "month")) %>%
+  left_join(delist_m, by = c("permno", "ym")) %>%
+  mutate(ret_adj = case_when(
+           !is.na(ret) & !is.na(dlret) ~ (1 + ret) * (1 + dlret) - 1,
+           is.na(ret)  & !is.na(dlret) ~ dlret,
+           TRUE ~ ret),
+         me = abs(prc) * shrout / 1000)        # market value, $ millions
+
+# 2. Share code, exchange and industry valid on each date
+names_m <- msenames %>% mutate(namedt = as.Date(namedt), nameendt = as.Date(nameendt))
+crsp <- crsp %>%
+  inner_join(names_m, by = "permno", relationship = "many-to-many") %>%
+  filter(date >= namedt, date <= nameendt) %>%
+  select(permno, permco, date, ym, ret_adj, prc, me, shrcd, exchcd, siccd) %>%
+  arrange(permno, ym) %>%
+  group_by(permno) %>%
+  mutate(me_lag = lag(me), ym_lag = lag(ym)) %>%
+  ungroup() %>%
+  # last month's value only counts if it really is last month
+  mutate(me_lag = ifelse(!is.na(ym_lag) & ym_lag == ym %m-% months(1), me_lag, NA))
+
+# 3. Momentum at each June: return from July of the previous year to May
+#    (months -12 to -2), skipping the most recent month as is standard.
+mom_june <- crsp %>%
+  mutate(form_year = ifelse(month(ym) >= 7, year(ym) + 1, year(ym))) %>%
+  filter(month(ym) != 6) %>%
+  group_by(permno, form_year) %>%
+  summarise(mom = prod(1 + ret_adj, na.rm = TRUE) - 1,
+            n_mom = sum(!is.na(ret_adj)), .groups = "drop") %>%
+  filter(n_mom >= 8)
+```
+
+```{r compustat}
+# ---- Compustat: one row per firm per calendar year of the fiscal year end
+comp <- funda %>%
+  mutate(datadate = as.Date(datadate), cal_year = year(datadate)) %>%
+  arrange(gvkey, cal_year, desc(datadate)) %>%
+  distinct(gvkey, cal_year, .keep_all = TRUE) %>%     # if a firm changed fiscal year end
+  left_join(company %>% select(gvkey, sic), by = "gvkey") %>%
+  mutate(sic_c = coalesce(as.numeric(sich), as.numeric(sic)))
+
+# R&D: missing R&D is treated as zero
+rd <- comp %>% transmute(gvkey, cal_year, xrd = coalesce(xrd, 0))
+rd_wide <- rd %>% rename(xrd_l0 = xrd)
+for (k in 1:6) {
+  rd_wide <- left_join(rd_wide,
+                       rd %>% mutate(cal_year = cal_year + k) %>% rename(!!paste0("xrd_l", k) := xrd),
+                       by = c("gvkey", "cal_year"))
+}
+rd_wide <- rd_wide %>%
+  mutate(across(starts_with("xrd_l"), ~ coalesce(.x, 0)),
+         # R&D capital two years back (Hirshleifer, Hsu and Li 2013):
+         # RDC(t-2) = R&D(t-2) + 0.8 R&D(t-3) + 0.6 R&D(t-4) + 0.4 R&D(t-5) + 0.2 R&D(t-6)
+         rdc = xrd_l2 + 0.8 * xrd_l3 + 0.6 * xrd_l4 + 0.4 * xrd_l5 + 0.2 * xrd_l6,
+         # R&D summed from t-2 to t-6, used to scale citations
+         rd_sum = xrd_l2 + xrd_l3 + xrd_l4 + xrd_l5 + xrd_l6) %>%
+  select(gvkey, cal_year, rdc, rd_sum)
+
+comp <- comp %>%
+  left_join(rd_wide, by = c("gvkey", "cal_year")) %>%
+  arrange(gvkey, cal_year) %>%
+  group_by(gvkey) %>%
+  mutate(at_lag   = ifelse(lag(cal_year) == cal_year - 1, lag(at), NA),
+         roa_next = ifelse(lead(cal_year) == cal_year + 1, lead(ib) / lead(at), NA)) %>%
+  ungroup() %>%
+  mutate(be    = ceq + coalesce(txditc, 0),
+         roa   = ib / at,
+         lev   = (coalesce(dltt, 0) + coalesce(dlc, 0)) / at,
+         ag    = at / at_lag - 1,
+         rd_at = coalesce(xrd, 0) / at) %>%
+  filter(at > 0)
+```
+
+```{r innovation}
+# ---- Innovation measures for calendar year y ------------------------------
+# Patents granted in year y, and citations made during year y to the firm's
+# patents granted in years y-5 to y-1. Both are public by December of year y.
+pat_y <- pat_fy %>% transmute(gvkey, cal_year = grant_year, n_patents)
+
+cite_y <- cites_fy %>%
+  filter(cited_grant_year >= cite_year - 5, cited_grant_year <= cite_year - 1) %>%
+  group_by(gvkey, cal_year = cite_year) %>%
+  summarise(n_cites = sum(n_cites), .groups = "drop")
+
+# First year each firm received a patent in the data
+first_grant <- pat_fy %>% filter(n_patents > 0) %>%
+  group_by(gvkey) %>% summarise(first_grant_year = min(grant_year))
+
+innov <- full_join(pat_y, cite_y, by = c("gvkey", "cal_year"))
+
+# Data check: print a warning in the PDF if the citation data came back empty
+n_cite_rows <- nrow(cite_y)
+```
+
+```{r sample}
+# ---- Build the June portfolio-formation sample ---------------------------
+june <- crsp %>%
+  filter(month(ym) == 6, year(ym) %in% FORM_YEARS) %>%
+  mutate(form_year = year(ym)) %>%
+  select(permno, form_year, me_june = me, prc_june = prc, shrcd, exchcd, siccd, date)
+
+dec_me <- crsp %>%                       # December market value for book-to-market
+  filter(month(ym) == 12) %>%
+  transmute(permno, form_year = year(ym) + 1, me_dec = me)
+
+ccm_c <- ccm %>%
+  mutate(linkdt = as.Date(linkdt),
+         linkenddt = coalesce(as.Date(linkenddt), as.Date("2099-12-31")))  # missing = still active
+
+# Count firm-years as each filter is applied (for the sample table)
+steps <- list()
+steps[["CRSP stocks of patenting firms, June 2012-2020"]] <- june
+s1 <- june %>% filter(shrcd %in% c(10, 11), exchcd %in% 1:3)
+steps[["Common shares on NYSE, AMEX or NASDAQ"]] <- s1
+s2 <- s1 %>% filter(!(siccd >= 6000 & siccd <= 6999), !(siccd >= 4900 & siccd <= 4999))
+steps[["Excluding financials and utilities"]] <- s2
+s3 <- s2 %>% filter(!is.na(me_june), me_june > 0)
+steps[["Valid June price and market value"]] <- s3
+
+# Link to Compustat with a link that is valid on the June date, and use
+# accounting data from the fiscal year ending in calendar year t-1: at
+# least 6 months old in June of year t, so it was public (no look-ahead)
+s4 <- s3 %>%
+  inner_join(ccm_c, by = "permno", relationship = "many-to-many") %>%
+  filter(date >= linkdt, date <= linkenddt) %>%
+  distinct(permno, form_year, .keep_all = TRUE) %>%
+  mutate(cal_year = form_year - 1) %>%
+  inner_join(comp, by = c("gvkey", "cal_year"))
+steps[["Matched to Compustat (fiscal year ending in t-1)"]] <- s4
+
+# Keep a firm only once it has received its first patent (by year t-1).
+# Using firms that will patent LATER would use future information.
+s5 <- s4 %>%
+  inner_join(first_grant, by = "gvkey") %>%
+  filter(first_grant_year <= form_year - 1)
+steps[["Firm has received a patent by year t-1 (final sample)"]] <- s5
+
+panel <- s5 %>%
+  left_join(innov, by = c("gvkey", "cal_year")) %>%
+  left_join(dec_me, by = c("permno", "form_year")) %>%
+  left_join(mom_june, by = c("permno", "form_year")) %>%
+  left_join(nyse_bp, by = "form_year") %>%
+  mutate(n_patents = coalesce(n_patents, 0),   # no patent record that year = 0
+         n_cites   = coalesce(n_cites, 0),
+         pat_eff  = ifelse(rdc > 0, n_patents / rdc, NA),       # patents per $m of R&D capital
+         cite_eff = ifelse(rd_sum > 0, n_cites / rd_sum, NA),   # citations per $m of R&D
+         has_patent = n_patents > 0,
+         bm   = ifelse(be > 0 & me_dec > 0, be / me_dec, NA),
+         size_cls = case_when(me_june < nyse_p20 ~ "Micro",
+                              me_june < nyse_p50 ~ "Small",
+                              TRUE ~ "Big"),
+         sector = case_when(
+           sic_c >= 2833 & sic_c <= 2836 ~ "Pharma & biotech",
+           (sic_c >= 3570 & sic_c <= 3579) | (sic_c >= 3670 & sic_c <= 3679) |
+             (sic_c >= 7370 & sic_c <= 7379) ~ "Computers, chips & software",
+           sic_c >= 3800 & sic_c <= 3899 ~ "Instruments & medical devices",
+           sic_c >= 2000 & sic_c <= 3999 ~ "Other manufacturing",
+           sic_c >= 1000 & sic_c <= 1499 ~ "Mining & energy",
+           TRUE ~ "Services, trade & other"))
+
+# Portfolios, re-formed every June: terciles of each measure among firms
+# with a positive value; firms with no new patent in t-1 form their own group
+tercile <- function(x) c("Low", "Mid", "High")[ntile(x, 3)]
+panel <- panel %>%
+  group_by(form_year) %>%
+  mutate(pat_grp = case_when(
+           n_patents == 0 ~ "No new patents",
+           !is.na(pat_eff) ~ tercile(ifelse(n_patents > 0, pat_eff, NA)),
+           TRUE ~ NA_character_),
+         cite_grp = ifelse(!is.na(cite_eff) & n_cites > 0,
+                           tercile(ifelse(n_cites > 0, cite_eff, NA)), NA_character_)) %>%
+  ungroup()
+
+# Holding period: July of year t to June of year t+1
+hold <- crsp %>%
+  mutate(form_year = ifelse(month(ym) >= 7, year(ym), year(ym) - 1)) %>%
+  select(permno, form_year, ym, ret_adj, me_lag) %>%
+  inner_join(panel %>% select(permno, gvkey, form_year, me_june, prc_june, size_cls,
+                              pat_grp, cite_grp, pat_eff, cite_eff, n_patents, at,
+                              bm, mom, roa, lev, ag, rd_at),
+             by = c("permno", "form_year")) %>%
+  filter(!is.na(ret_adj)) %>%
+  mutate(w = coalesce(me_lag, me_june))    # value weight: last month's market value
+```
+
+```{r portfolios, include=FALSE}
+# Monthly return of each portfolio: equal-weighted and value-weighted, in %
+port_ret <- function(d, grp) {
+  d %>% filter(!is.na(.data[[grp]])) %>%
+    group_by(ym, g = .data[[grp]]) %>%
+    summarise(ew = 100 * mean(ret_adj),
+              vw = 100 * weighted.mean(ret_adj, w, na.rm = TRUE),
+              n = n(), .groups = "drop")
+}
+pr_pat  <- port_ret(hold, "pat_grp")
+pr_cite <- port_ret(hold, "cite_grp")
+
+ff <- ff5 %>% left_join(ffmom, by = "yyyymm") %>%
+  rename_with(~ gsub("[^A-Za-z]", "", .x)) %>%        # "Mkt.RF" -> "MktRF"
+  mutate(ym = as.Date(paste0(yyyymm, "01"), "%Y%m%d"))
+
+# Average with a Newey-West t-statistic (allows for autocorrelation)
+nw_mean <- function(x) {
+  m <- lm(x ~ 1)
+  ct <- coeftest(m, vcov = NeweyWest(m, lag = 3, prewhite = FALSE))
+  c(est = ct[1, 1], t = ct[1, 3], p = ct[1, 4])
+}
+# Fama-French five-factor + momentum alpha, Newey-West t-statistic
+nw_alpha <- function(spread) {
+  d <- spread %>% inner_join(ff, by = "ym")
+  m <- lm(r ~ MktRF + SMB + HML + RMW + CMA + Mom, data = d)
+  ct <- coeftest(m, vcov = NeweyWest(m, lag = 3, prewhite = FALSE))
+  c(est = ct[1, 1], t = ct[1, 3], p = ct[1, 4])
+}
+
+port_table <- function(pr, groups) {
+  rows <- list()
+  for (wt in c("ew", "vw")) {
+    wide <- pr %>% select(ym, g, r = all_of(wt)) %>%
+      pivot_wider(names_from = g, values_from = r)
+    for (g in intersect(groups, names(wide))) {   # skip a group that is empty
+      # a single portfolio's alpha uses its return minus the risk-free rate
+      excess <- wide %>% select(ym, r = all_of(g)) %>%
+        inner_join(ff %>% select(ym, RF), by = "ym") %>%
+        transmute(ym, r = r - RF)
+      a <- nw_alpha(excess)
+      rows[[length(rows) + 1]] <- tibble(weight = wt, group = g,
+        mean = mean(wide[[g]], na.rm = TRUE), alpha = a["est"], alpha_t = a["t"])
+    }
+    # High minus Low is already a zero-cost return: no risk-free rate needed
+    if (!all(c("High", "Low") %in% names(wide))) next
+    sp <- wide %>% transmute(ym, r = High - Low) %>% filter(!is.na(r))
+    m <- nw_mean(sp$r); a <- nw_alpha(sp)
+    rows[[length(rows) + 1]] <- tibble(weight = wt, group = "High - Low",
+      mean = m["est"], mean_t = m["t"], mean_p = m["p"],
+      alpha = a["est"], alpha_t = a["t"], alpha_p = a["p"])
+  }
+  empty <- tibble(weight = character(), group = character(), mean = numeric(),
+                  alpha = numeric(), alpha_t = numeric(), mean_t = numeric(),
+                  mean_p = numeric(), alpha_p = numeric())
+  bind_rows(empty, rows)
+}
+pt_pat  <- port_table(pr_pat,  c("No new patents", "Low", "Mid", "High"))
+pt_cite <- port_table(pr_cite, c("Low", "Mid", "High"))
+
+fmt_t <- function(est, t) ifelse(is.na(t), sprintf("%.2f", est), sprintf("%.2f (%.2f)", est, t))
+show_pt <- function(pt, cap) {
+  if (nrow(pt) == 0) return(cat("\n(No firms with this measure: table not available.)\n"))
+  pt %>%
+    mutate(m = fmt_t(mean, mean_t), a = fmt_t(alpha, alpha_t)) %>%
+    select(weight, group, m, a) %>%
+    pivot_wider(names_from = weight, values_from = c(m, a)) %>%
+    select(Portfolio = group, `Mean (EW)` = m_ew, `Alpha (EW)` = a_ew,
+           `Mean (VW)` = m_vw, `Alpha (VW)` = a_vw) %>%
+    kable(booktabs = TRUE, linesep = "", align = "lrrrr", caption = cap) %>%
+    kable_styling(latex_options = "HOLD_position", font_size = 9) %>%
+    row_spec(nrow(pt) / 2, bold = TRUE) %>%
+    footnote(general = "Monthly returns in %. EW = equal-weighted, VW = value-weighted by last month's market value. Alphas are from regressions on the Fama-French five factors and momentum (excess returns for single portfolios). Newey-West t-statistics (3 lags) in parentheses.",
+             threeparttable = TRUE)
+}
+hml_pat  <- pt_pat  %>% filter(group == "High - Low")   # row 1 = EW, row 2 = VW
+hml_cite <- pt_cite %>% filter(group == "High - Low")
+sig <- function(p) ifelse(p < 0.05, "statistically significant at the 5% level",
+                    ifelse(p < 0.10, "significant only at the 10% level",
+                           "not statistically significant"))
+```
+
+```{r cite-warning, results='asis'}
+if (n_cite_rows == 0 || sum(panel$n_cites) == 0) cat("\\begin{center}\\fbox{\\textbf{DATA CHECK: no citations matched to sample firms. Citation results are not valid.}}\\end{center}\n")
+```
+
+\begin{titlepage}
+\thispagestyle{empty}
+\centering
+
+\vspace*{2cm}
+
+{\large ACCT 3112 Final Project\par}
+
+\vspace{2.5cm}
+
+{\LARGE\bfseries Corporate Innovation and Stock Returns\par}
+\vspace{0.4cm}
+{\Large Patents, Citations and Future Stock Returns\par of US Patenting Firms\par}
+
+\vspace{2.5cm}
+
+{\large\textbf{Group members}\par}
+\vspace{0.3cm}
+{\large Lee Munha\par}
+{\large Hyun Alex Dongyun\par}
+{\large Tu Keqing\par}
+
+\vfill
+
+{\large Course: ACCT 3112\par}
+{\large Instructor: Doyeon Kim\par}
+\vspace{0.3cm}
+{\large Submission date: December 1, 2026\par}
+
+\vspace{1cm}
+\end{titlepage}
+
+\pagenumbering{roman}
+
+# Abstract {-}
+
+This study examines the extent to which corporate innovation, measured by patent efficiency (patents per dollar of R&D capital) and citation efficiency, is associated with subsequent stock returns. Using WRDS US Patents (patents granted 2011--2019), Compustat and CRSP, we form portfolios each June from 2012 to 2020 and track returns over the following twelve months for `r format(n_distinct(panel$permno), big.mark = ",")` firms. Portfolios sorted on patent efficiency show a value-weighted high-minus-low spread of `r sprintf("%.2f", hml_pat$mean[2])`% per month (t = `r sprintf("%.2f", hml_pat$mean_t[2])`), which is `r sig(hml_pat$mean_p[2])`. Portfolios sorted on citation efficiency show a spread of `r sprintf("%.2f", hml_cite$mean[2])`% per month (t = `r sprintf("%.2f", hml_cite$mean_t[2])`), but Fama-MacBeth regressions that control for size, book-to-market, momentum and other firm characteristics find no statistically significant relationship for either measure. Tests of future profitability and firm size provide limited support for a mispricing explanation. Overall, the evidence on the relationship between patent-based innovation and subsequent returns is mixed and should be interpreted as an observed association rather than evidence of causation or mispricing.
+
+\newpage
+
+\tableofcontents
+
+\newpage
+\pagenumbering{arabic}
+
+# Introduction
+
+## Background
+
+US firms spend hundreds of billions of dollars a year on research and development, and patents are the most visible output of that spending. Yet the value of a patent is hard to see from outside the firm: its payoff is uncertain, arrives years later, and does not appear on the balance sheet. This raises a question that matters to investors and accountants alike. **Does the stock market correctly price the information in firms' innovation, or do innovative firms earn returns the market did not expect?**
+
+We study every US firm that appears in all three of our databases: WRDS US Patents, Compustat and CRSP. We link each patent granted from 2011 to 2019 to the Compustat firm that owns it, and form portfolios every June from 2012 to 2020. We measure innovation in two ways: the number of patents a firm produces per dollar of R&D, and how often other inventors cite those patents. We then test whether firms that rank high on these measures earn higher stock returns over the following year, and whether any difference can be explained by risk.
+
+Our final sample contains **`r format(n_distinct(panel$permno), big.mark = ",")` firms**, **`r format(nrow(panel), big.mark = ",")` firm-years** and **`r format(nrow(hold), big.mark = ",")` monthly stock returns**. The value-weighted portfolio of the most patent-efficient firms earned `r sprintf("%.2f", hml_pat$mean[2])`% per month relative to the least efficient firms (t = `r sprintf("%.2f", hml_pat$mean_t[2])`), a difference that is `r sig(hml_pat$mean_p[2])`. Citation efficiency shows a different pattern: the value-weighted high-minus-low spread is `r sprintf("%.2f", hml_cite$mean[2])`% per month (t = `r sprintf("%.2f", hml_cite$mean_t[2])`), but it does not hold up in the firm-level regressions.
+
+## Hypotheses Development
+
+Two strands of research motivate our hypotheses. First, patents carry economic value. Kogan, Papanikolaou, Seru and Stoffman (2017) show that the stock market reacts to patent grants and that the value of a firm's patents predicts its future growth. Highly cited patents are associated with higher firm market value than rarely cited ones (Hall, Jaffe and Trajtenberg 2005), so citations measure patent quality, not only quantity.
+
+Second, investors may not fully price that value. Hirshleifer, Hsu and Li (2013) find that firms producing more patents and citations per dollar of R&D, which they call *innovative efficiency*, earn higher future returns that standard risk factors do not explain. Cohen, Diether and Malloy (2013) find that the market fails to price firms' past ability to turn R&D into sales growth. Both papers point to investors' limited attention to complex, long-term information.
+
+We test whether these findings hold in newer data, for patents granted from 2011 to 2019. Our three hypotheses are:
+
+* **H1 (quantity):** Firms with higher patent efficiency (patents per dollar of R&D capital) earn higher stock returns over the next 12 months.
+* **H2 (quality):** Firms whose patents receive more citations per dollar of R&D earn higher future returns, beyond the effect of patent counts.
+* **H3 (mispricing rather than risk):** Any return difference survives controls for the Fama-French five factors and momentum; innovation also predicts future profitability; and the effect is stronger among smaller firms, which receive less investor attention.
+
+# Data
+
+## Sources
+
+```{r sources-table}
+tibble(
+  Source = c("WRDS US Patents (wrdsapps_patents)", "Compustat North America, annual",
+             "CRSP monthly stock file", "CRSP/Compustat Merged link table",
+             "Kenneth R. French Data Library"),
+  `What we use` = c("Patent grant dates, patent-to-firm (gvkey) links, and citations between patents",
+                    "R&D, assets, earnings, book equity, debt, industry codes",
+                    "Monthly returns, prices, shares outstanding, delisting returns; NYSE size breakpoints",
+                    "Links Compustat firms (gvkey) to CRSP stocks (permno)",
+                    "Fama-French five factors and momentum factor"),
+  Years = c("Granted 2011–2019", "Fiscal years 2005–2020", "Jan 2010–Jun 2021",
+            "All valid links", "Jul 2012–Jun 2021")
+) %>%
+  kable(booktabs = TRUE, linesep = "", caption = "Data sources") %>%
+  kable_styling(latex_options = c("HOLD_position", "scale_down"), font_size = 9) %>%
+  column_spec(2, width = "7cm")
+```
+
+All WRDS data were accessed through the Wharton Research Data Services PostgreSQL server using the `RPostgres` package (script `01-download-wrds.R`). WRDS US Patents has three tables: `uspatents_meta` (one row per patent, with its grant date), `uspatents_gvkey_linking` (which Compustat firm owns each patent) and `uspatents_citations` (which patents cite which, with both grant dates). The factor returns come from the Kenneth R. French Data Library (French 2026).
+
+## Sample: the intersection of the three databases
+
+A firm enters our sample if it (1) owns at least one patent in WRDS US Patents, (2) has Compustat accounting data, and (3) has a CRSP stock that links to its Compustat record. We apply standard filters: ordinary common shares (CRSP share codes 10 and 11) listed on NYSE, AMEX or NASDAQ, excluding financial firms (SIC 6000–6999) and utilities (SIC 4900–4999), whose accounting is not comparable.
+
+## Timing: no look-ahead
+
+Every June of year $t$ (2012 to 2020) we form portfolios and hold them from July of year $t$ to June of year $t+1$. Each portfolio uses only information investors could have had by the end of June:
+
+* **Accounting data** come from the fiscal year ending in calendar year $t-1$, at least six months before formation (Fama and French 1993).
+* **Patents** are those *granted* in calendar year $t-1$. Patent applications are not always public when filed, and many 2018–2019 applications had not been granted when the data end.
+* **Citations** are those made during calendar year $t-1$ (the citing patent's grant year) to the firm's patents granted in years $t-6$ to $t-2$. Counting all citations a patent ever receives would use citations made after the formation date.
+* **Patenting firms:** a firm enters the sample only from the year after its first patent grant in the data. Including a firm in 2012 because it patents in 2018 would select firms using future information.
+* **Market value** is measured at the end of June of year $t$. Value weights use the previous month's market value.
+* **Delisting returns** from CRSP are added in the month a firm delists, so firms that fail or are acquired stay in the sample (no survivorship bias). Where CRSP has no delisting return for a performance-related delisting, we use $-30\%$ (Shumway 1997).
+
+```{r sample-table}
+sample_tbl <- tibble(
+  Step = names(steps),
+  `Firm-years` = sapply(steps, nrow),
+  `Distinct stocks` = sapply(steps, function(d) n_distinct(d$permno))
+)
+sample_tbl %>%
+  mutate(across(-Step, ~ format(.x, big.mark = ","))) %>%
+  kable(booktabs = TRUE, linesep = "", align = "lrr",
+        caption = "Sample construction (June of each year, 2012–2020)") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+## Variables
+
+```{r var-table}
+tibble(
+  Variable = c("Patent efficiency", "Citation efficiency", "Size", "Book-to-market",
+               "Momentum", "R&D / assets", "ROA", "Leverage", "Asset growth"),
+  Definition = c("Patents granted in t-1 divided by R&D capital of t-3 (R&D over five years, depreciated 20% a year), per $ million",
+                 "Citations made in t-1 to the firm's patents granted in t-6 to t-2, divided by R&D summed over t-3 to t-7, per $ million",
+                 "Log of CRSP market value at the end of June t ($ million)",
+                 "Book equity (ceq + txditc) over December t-1 market value (log in regressions)",
+                 "Stock return from July t-1 to May t",
+                 "R&D expense over total assets",
+                 "Income before extraordinary items over total assets",
+                 "Long-term plus short-term debt over total assets",
+                 "Percentage change in total assets")
+) %>%
+  kable(booktabs = TRUE, linesep = "", caption = "Variable definitions (portfolios formed in June of year t)") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9) %>%
+  column_spec(2, width = "11cm")
+```
+
+R&D capital follows Hirshleifer, Hsu and Li (2013) and is lagged because R&D takes time to produce patents. Missing R&D is treated as zero, so a firm with no R&D capital has no efficiency score. In the regressions, all ratios are winsorised at the 1st and 99th percentiles each year to limit the effect of extreme values.
+
+# Summary statistics
+
+```{r by-year}
+by_year <- panel %>%
+  group_by(form_year) %>%
+  summarise(Firms = n(), share_new = 100 * mean(has_patent),
+            patents = sum(n_patents))
+share_pat <- 100 * mean(panel$has_patent)
+top_share <- panel %>% group_by(form_year) %>%
+  summarise(top10 = sum(sort(n_patents, decreasing = TRUE)[1:10]) / sum(n_patents)) %>%
+  summarise(mean(top10)) %>% pull() * 100
+size_mix <- panel %>% count(size_cls) %>% mutate(pct = 100 * n / sum(n))
+pct_of <- function(cls) sprintf("%.0f", size_mix$pct[size_mix$size_cls == cls])
+```
+
+```{r desc-prep, include=FALSE}
+ss <- panel %>%
+  summarise(me_mean = mean(me_june) / 1000, me_med = median(me_june) / 1000,
+            pat_mean = mean(n_patents), pat_med = median(n_patents),
+            cit_mean = mean(n_cites), cit_med = median(n_cites),
+            roa_mean = mean(roa, na.rm = TRUE), roa_med = median(roa, na.rm = TRUE),
+            rd_mean = mean(rd_at, na.rm = TRUE), rd_med = median(rd_at, na.rm = TRUE),
+            n_eff = sum(!is.na(pat_eff)), n_all = n())
+```
+
+This section describes the final sample before we turn to the figures and the results. Table 4 reports the number of observations, mean, standard deviation and quartiles of our main variables. Most of them are strongly right-skewed. The mean market value is $`r sprintf("%.2f", ss$me_mean)` billion but the median is only $`r sprintf("%.2f", ss$me_med)` billion, and the average firm-year has `r sprintf("%.1f", ss$pat_mean)` new patents and `r sprintf("%.1f", ss$cit_mean)` citations, against medians of `r sprintf("%.0f", ss$pat_med)` and `r sprintf("%.0f", ss$cit_med)`. A small number of very large and very active firms therefore pull the averages up, which is why we also report medians and quartiles.
+
+```{r sumstats}
+stat_vars <- c(`Market value ($bn)` = "me_bn", `Patents granted` = "n_patents",
+               `Citations received` = "n_cites", `Patent efficiency` = "pat_eff",
+               `Citation efficiency` = "cite_eff", `Book-to-market` = "bm",
+               `R&D / assets` = "rd_at", `ROA` = "roa", `Leverage` = "lev")
+panel %>%
+  mutate(me_bn = me_june / 1000) %>%
+  select(all_of(stat_vars)) %>%               # renames columns to the labels
+  pivot_longer(everything()) %>%
+  group_by(name) %>%
+  summarise(N = sum(!is.na(value)), Mean = mean(value, na.rm = TRUE),
+            SD = sd(value, na.rm = TRUE),
+            P25 = quantile(value, .25, na.rm = TRUE), Median = median(value, na.rm = TRUE),
+            P75 = quantile(value, .75, na.rm = TRUE)) %>%
+  mutate(name = factor(name, levels = names(stat_vars))) %>%
+  arrange(name) %>%
+  rename(Variable = name) %>%
+  mutate(N = format(N, big.mark = ",")) %>%
+  kable(booktabs = TRUE, linesep = "", digits = 2, align = "lrrrrrr",
+        caption = "Summary statistics, firm-years 2012–2020") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+The two efficiency measures have fewer observations (`r format(ss$n_eff, big.mark = ",")`) than the other variables (`r format(ss$n_all, big.mark = ",")` firm-years), because firms with no R&D capital have no efficiency score. About `r sprintf("%.0f", 100 * (1 - ss$n_eff / ss$n_all))`% of firm-years are therefore dropped from the efficiency-based portfolios and regressions.
+
+Patenting is very concentrated. In a typical year, `r sprintf("%.0f", share_pat)`% of our firms receive at least one new patent, and the ten most prolific firms account for about `r sprintf("%.0f", top_share)`% of all patents granted to the sample. The sample is also dominated by small companies: by NYSE size breakpoints, `r pct_of("Micro")`% of firm-years are micro-caps, `r pct_of("Small")`% are small and `r pct_of("Big")`% are big. This is why we report value-weighted results, where large firms count more, next to equal-weighted ones.
+
+The financial variables describe firms that invest heavily in R&D but are not always profitable. The mean R&D-to-assets ratio is `r sprintf("%.2f", ss$rd_mean)` and the median is `r sprintf("%.2f", ss$rd_med)`. The mean ROA (`r sprintf("%.2f", ss$roa_mean)`) is below the median (`r sprintf("%.2f", ss$roa_med)`), which means that a group of loss-making firms pulls the average down. These differences are one reason why we control for firm characteristics in the regressions.
+
+## Concentration of patenting
+
+```{r tab-conc}
+conc <- panel %>%
+  mutate(bucket = cut(n_patents, breaks = c(-Inf, 0, 1, 5, 20, 100, Inf),
+                      labels = c("0", "1", "2-5", "6-20", "21-100", "More than 100"))) %>%
+  group_by(`New patents in the year` = bucket) %>%
+  summarise(`Firm-years` = n(),
+            `% of firm-years` = 100 * n() / nrow(panel),
+            `% of all patents` = 100 * sum(n_patents) / sum(panel$n_patents),
+            .groups = "drop")
+conc %>%
+  mutate(`Firm-years` = format(`Firm-years`, big.mark = ",")) %>%
+  kable(booktabs = TRUE, linesep = "", digits = 1, align = "lrrr",
+        caption = "Firm-years by number of new patents") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+The table sorts firm-years by the number of patents granted in the year before portfolio formation. `r sprintf("%.0f", conc[[3]][1])`% of firm-years have no new patent, while firm-years with more than 100 new patents make up only `r sprintf("%.1f", conc[[3]][nrow(conc)])`% of the sample but `r sprintf("%.0f", conc[[4]][nrow(conc)])`% of all patents. This shows that a small group of very active patenters generates most of the patents, and that most firm-years have few or none.
+
+## Characteristics by patenting group
+
+```{r tab-chars}
+chars <- panel %>%
+  filter(!is.na(pat_grp)) %>%
+  mutate(pat_grp = factor(pat_grp, levels = c("No new patents", "Low", "Mid", "High"))) %>%
+  group_by(Portfolio = pat_grp) %>%
+  summarise(`Firm-years` = n(),
+            `Market value ($bn)` = median(me_june) / 1000,
+            Patents = median(n_patents),
+            `Patent eff.` = median(pat_eff, na.rm = TRUE),
+            `R&D / assets` = median(rd_at, na.rm = TRUE),
+            ROA = median(roa, na.rm = TRUE),
+            `Book-to-market` = median(bm, na.rm = TRUE),
+            Leverage = median(lev, na.rm = TRUE),
+            .groups = "drop")
+
+chars_show <- chars %>%
+  mutate(`Firm-years` = format(`Firm-years`, big.mark = ","),
+         across(-c(Portfolio, `Firm-years`), ~ sprintf("%.2f", .x)))
+
+chars_t <- as.data.frame(t(chars_show[, -1]))
+colnames(chars_t) <- as.character(chars_show$Portfolio)
+chars_t <- tibble::rownames_to_column(chars_t, "Median")
+
+chars_t %>%
+  kable(booktabs = TRUE, linesep = "", align = "lrrrr",
+        caption = "Median characteristics of the patent-efficiency groups") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+The table shows the median characteristics of the four groups we use in the portfolio sorts in Section 5: firms with no new patent and the Low, Mid and High terciles of patent efficiency. The median market value is $`r sprintf("%.2f", chars[[3]][chars$Portfolio == "Low"])` billion in the Low group but only $`r sprintf("%.2f", chars[[3]][chars$Portfolio == "High"])` billion in the High group, so high patent efficiency is more common among smaller firms. The four groups cover `r format(sum(chars$"Firm-years"), big.mark = ",")` of `r format(nrow(panel), big.mark = ",")` firm-years; the rest have new patents but no R&D capital and therefore no efficiency score. Because the groups differ in size and profitability, differences in returns across portfolios could reflect these characteristics and not innovation alone, which is why we also report alphas and control for firm characteristics in the regressions.
+
+## Correlations
+
+```{r tab-corr}
+cm <- panel %>%
+  transmute(`Log market value` = log(me_june),
+            `Log(1 + patents)` = log1p(n_patents),
+            `Log(1 + patent eff.)` = log1p(pat_eff),
+            `Log(1 + citation eff.)` = log1p(cite_eff),
+            `R&D / assets` = rd_at, ROA = roa, Leverage = lev) %>%
+  cor(use = "pairwise.complete.obs")
+
+cm_show <- round(cm, 2)
+cm_show[upper.tri(cm_show)] <- NA
+tab_names <- rownames(cm_show)
+rownames(cm_show) <- paste0(seq_along(tab_names), ". ", tab_names)
+colnames(cm_show) <- as.character(seq_along(tab_names))
+
+cm_show %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column(" ") %>%
+  mutate(across(-1, ~ ifelse(is.na(.x), "", sprintf("%.2f", .x)))) %>%
+  kable(booktabs = TRUE, linesep = "", align = "lccccccc",
+        caption = "Correlations between key variables") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 8)
+```
+
+The table above shows pairwise correlations, using logs for the skewed variables; the column numbers refer to the variables listed in the rows.
+The correlation between the logs of the two measures is `r sprintf("%.2f", with(subset(panel, pat_eff > 0 & cite_eff > 0), cor(log(pat_eff), log(cite_eff))))` among firm-years where both measures are positive. The value in the table (`r sprintf("%.2f", cm["Log(1 + patent eff.)", "Log(1 + citation eff.)"])`) is lower because it uses log(1 + x) and includes firm-years with zero values. 
+
+# Data visualization
+
+Before turning to returns, we look at how patenting is distributed over time, across industries, by firm size and across the two innovation measures. Each figure is followed by a short explanation of what it shows, how to read it and why it matters for our research design. In particular, the figures show that the sample is concentrated in a small number of heavy patenters and that the innovation measures are strongly right-skewed, which is why we use value-weighted portfolios and a logarithmic transformation in the regressions.
+
+
+```{r viz-prep, include=FALSE}
+viz_pat <- panel %>%
+  filter(!is.na(pat_eff), pat_eff > 0) %>%
+  mutate(sector = forcats::fct_reorder(sector, pat_eff, median))
+
+set.seed(10)
+viz_samp <- slice_sample(viz_pat, n = min(2000, nrow(viz_pat)))
+
+sector_med <- viz_pat %>%
+  group_by(sector) %>%
+  summarise(med = median(pat_eff), .groups = "drop") %>%
+  arrange(desc(med))
+
+sector_tbl <- panel %>%
+  group_by(sector) %>%
+  summarise(share_pat = 100 * sum(n_patents) / sum(panel$n_patents), .groups = "drop") %>%
+  arrange(desc(share_pat))
+
+size_tbl <- panel %>%
+  filter(!is.na(size_cls)) %>%
+  count(size_cls, sort = TRUE) %>%
+  mutate(pct = 100 * n / sum(n))
+
+size_med <- panel %>%
+  filter(!is.na(pat_eff), pat_eff > 0, !is.na(size_cls)) %>%
+  group_by(size_cls) %>%
+  summarise(med = median(pat_eff), .groups = "drop") %>%
+  arrange(desc(med))
+
+hex_dat <- panel %>% filter(pat_eff > 0, cite_eff > 0)
+hex_cor <- cor(log(hex_dat$pat_eff), log(hex_dat$cite_eff))
+```
+
+## Patenting over time
+
+```{r fig-year, fig.height=3, fig.pos="H", fig.cap="Patents granted to sample firms by year, with the number of firms in each formation year"}
+by_year %>%
+  ggplot(aes(form_year - 1, patents / 1000)) +
+  geom_col(fill = "#3B6EA8") +
+  geom_text(aes(label = paste0(format(Firms, big.mark = ","), " firms")), vjust = -0.4, size = 2.6) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(x = "Patent grant year (portfolios formed the following June)",
+       y = "Patents granted (thousands)")
+```
+
+The figure shows how many patents our sample firms were granted in each year from 2011 to 2019, with the number of firms in each portfolio formation year written above the bars. Each bar is the total number of patents in thousands, so taller bars mean more patenting activity in that grant year. Patents range between `r sprintf("%.0f", min(by_year$patents) / 1000)` and `r sprintf("%.0f", max(by_year$patents) / 1000)` thousand per year, while the number of firms ranges from `r format(min(by_year$Firms), big.mark = ",")` to `r format(max(by_year$Firms), big.mark = ",")`. The figure matters because it shows that the sample covers a broad set of patenting firms in every year, so our results are not driven by a single year.
+
+## Patenting by industry
+
+```{r fig-sector, fig.height=3, fig.pos="H", fig.cap="Share of firm-years with a new patent, and share of all patents, by industry"}
+panel %>%
+  group_by(sector) %>%
+  summarise(`Firm-years with a new patent (%)` = 100 * mean(has_patent),
+            `Share of all patents (%)` = 100 * sum(n_patents) / sum(panel$n_patents)) %>%
+  pivot_longer(-sector) %>%
+  ggplot(aes(value, forcats::fct_reorder(sector, value), fill = name)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("#3B6EA8", "#E0A030")) +
+  labs(x = "%", y = NULL, fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+The figure compares two measures of patenting for each industry: the blue bars show the share of firm-years with at least one new patent, and the orange bars show the industry's share of all patents granted to the sample. Industries are sorted by bar length, so the longest bars are at the top. The `r as.character(sector_tbl$sector[1])` sector accounts for the largest share of all patents (`r sprintf("%.0f", sector_tbl$share_pat[1])`%). The two kinds of bars can differ a lot: an industry can have many patenting firms but a small share of total patents, which is why we look at the number of patents and not only at whether a firm patents.
+
+## Firm size in the sample
+
+```{r fig-size-count, fig.height=2.6, fig.pos="H", fig.cap="Firm-years by size class (NYSE size breakpoints)"}
+panel %>%
+  filter(!is.na(size_cls)) %>%
+  ggplot(aes(forcats::fct_rev(forcats::fct_infreq(size_cls)))) +
+  geom_bar(fill = "#3B6EA8") +
+  geom_text(stat = "count", aes(label = after_stat(count)), hjust = -0.1, size = 3) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  coord_flip() +
+  labs(x = NULL, y = "Firm-years")
+```
+
+This bar chart counts firm-years in each size class, which we define using NYSE size breakpoints, and the number at the end of each bar is the count. The largest group is `r as.character(size_tbl$size_cls[1])` (`r sprintf("%.0f", size_tbl$pct[1])`% of firm-years). The figure shows that the sample is not balanced across sizes, so equal-weighted portfolios give small firms most of the weight, while value-weighted portfolios give more weight to large firms. This is why we report both weighting schemes and later estimate the regressions separately for small and large firms.
+
+## Distribution of innovation measures
+
+```{r fig-dist, fig.height=3, fig.pos="H", fig.cap="Distribution of patent efficiency and citation efficiency among firm-years with positive values (log scale; dashed line = median)"}
+panel %>%
+  select(`Patent efficiency` = pat_eff, `Citation efficiency` = cite_eff) %>%
+  pivot_longer(everything(), names_to = "measure", values_to = "value") %>%
+  filter(!is.na(value), value > 0) %>%
+  group_by(measure) %>%
+  mutate(med = median(value)) %>%
+  ungroup() %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 50, fill = "#3B6EA8") +
+  geom_vline(aes(xintercept = med), linetype = 2) +
+  scale_x_log10(labels = scales::label_number(drop0trailing = TRUE, big.mark = ",")) +
+  facet_wrap(~ measure, scales = "free") +
+  labs(x = "Efficiency (log scale)", y = "Firm-years")
+```
+
+The two histograms show how patent efficiency and citation efficiency are distributed across firm-years. Each bar counts the firm-years in a range of values, and the dashed line marks the median. The horizontal axis is on a log scale, so each step to the right multiplies the value by the same factor. On the original scale both measures are strongly right-skewed: the mean patent efficiency (`r sprintf("%.2f", mean(panel$pat_eff, na.rm = TRUE))`) is far above the median (`r sprintf("%.2f", median(panel$pat_eff, na.rm = TRUE))` in Table 4; `r sprintf("%.2f", median(panel$pat_eff[panel$pat_eff > 0], na.rm = TRUE))` among firm-years with positive values, as in the figure). A few firms with very high values therefore dominate the average, and this is why we winsorise the ratios at the 1st and 99th percentiles and use log(1 + efficiency) in the regressions.
+
+## Patent efficiency by industry
+
+```{r fig-sector-box, fig.height=3.4, fig.pos="H", fig.cap="Patent efficiency by industry (log scale; box = interquartile range, line = median; points = random sample of 2,000 firm-years)"}
+ggplot(viz_pat, aes(sector, pat_eff)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey90") +
+  geom_jitter(data = viz_samp, width = 0.2, height = 0, alpha = 0.15, size = 0.6,
+              colour = "#3B6EA8") +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE, big.mark = ",")) +
+  coord_flip() +
+  labs(x = NULL, y = "Patent efficiency (log scale)")
+```
+
+Each box shows the middle half of the patent-efficiency values in an industry, the line inside the box is the median, and the whiskers extend to the most extreme values within 1.5 times the interquartile range. The blue dots are a random sample of 2,000 firm-years, drawn with a fixed random seed so that the figure is reproducible, and they show how many observations lie behind each box. The median is highest in `r as.character(sector_med$sector[1])` (`r sprintf("%.2f", sector_med$med[1])`) and lowest in `r as.character(sector_med$sector[nrow(sector_med)])` (`r sprintf("%.2f", sector_med$med[nrow(sector_med)])`). Because the level and spread of efficiency differ across industries, we later control for firm characteristics and check the results separately for small and large firms.
+
+## Patent efficiency by firm size
+
+```{r fig-violin, fig.height=3, fig.pos="H", fig.cap="Patent efficiency by size class (log scale; dot = median, stars = 5th and 95th percentiles)"}
+panel %>%
+  filter(!is.na(pat_eff), pat_eff > 0, !is.na(size_cls)) %>%
+  ggplot(aes(size_cls, pat_eff)) +
+  geom_violin(fill = "grey90") +
+  stat_summary(fun = median, geom = "point", shape = 16, size = 2) +
+  stat_summary(fun = quantile, fun.args = list(probs = c(.05, .95)),
+               geom = "point", shape = 8, size = 2) +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE, big.mark = ",")) +
+  labs(x = NULL, y = "Patent efficiency (log scale)")
+```
+
+A violin plot shows the whole distribution rather than only quartiles: the wider the shape at a given height, the more firm-years have that value. The dot marks the median and the two stars mark the 5th and 95th percentiles. The median is highest for `r as.character(size_med$size_cls[1])` firms (`r sprintf("%.2f", size_med$med[1])`) and lowest for `r as.character(size_med$size_cls[nrow(size_med)])` firms (`r sprintf("%.2f", size_med$med[nrow(size_med)])`). The figure shows whether patent efficiency is related to firm size, which matters because size is also a well-known predictor of stock returns and is one of our control variables.
+
+## Patent efficiency over time
+
+```{r fig-trend, fig.height=3, fig.pos="H", fig.cap="Median patent efficiency by portfolio formation year and size class"}
+panel %>%
+  filter(!is.na(pat_eff), pat_eff > 0, !is.na(size_cls)) %>%
+  group_by(form_year, size_cls) %>%
+  summarise(med = median(pat_eff), .groups = "drop") %>%
+  ggplot(aes(form_year, med, colour = size_cls, linetype = size_cls)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = 2012:2020) +
+  labs(x = "Formation year", y = "Median patent efficiency", colour = "Size", linetype = "Size")
+```
+
+Each line is the median patent efficiency of firms in one size class in each portfolio formation year, drawn with different colours and line types so that it remains readable in black and white. Lines that move together indicate a common time pattern, while lines that diverge indicate that the change affects some size classes more than others. The figure shows whether the level of patent efficiency is stable over the sample period, which matters because we pool all years in the regressions and report sub-period results in the robustness section.
+
+## How the two measures relate
+
+```{r fig-hex, fig.height=3.2, fig.pos="H", fig.cap="Patent efficiency and citation efficiency (log-log, hexagonal bins; line = linear fit)"}
+ggplot(hex_dat, aes(pat_eff, cite_eff)) +
+  geom_hex(bins = 40) +
+  geom_smooth(method = "lm", se = FALSE, colour = "red", linewidth = 0.6) +
+  scale_x_log10(labels = scales::label_number(drop0trailing = TRUE, big.mark = ",")) +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE, big.mark = ",")) +
+  labs(x = "Patent efficiency (log scale)", y = "Citation efficiency (log scale)")
+```
+
+Each hexagon covers a small area of the plot, and its colour shows how many firm-years fall in it, which is easier to read than thousands of overlapping dots. The red line is a linear fit through the log values. The correlation between the logs of the two measures is `r sprintf("%.2f", with(subset(panel, pat_eff > 0 & cite_eff > 0), cor(log(pat_eff), log(cite_eff))))` among firm-years where both measures are positive. The correlation in the Correlations table is lower (`r sprintf("%.2f", cm["Log(1 + patent eff.)", "Log(1 + citation eff.)"])`) because it uses log(1 + x) and includes firm-years with zero values. A correlation of this size means that the two measures are clearly related but far from identical, so citation efficiency can still carry information beyond patent efficiency. The figure matters for H2 because we ask exactly this question, and the answer depends on how closely the two measures move together.
+
+# Results
+
+## Portfolio returns (H1 and H2)
+
+Each June we rank firms that received patents in the prior year into three equal groups by patent efficiency. Firms with no new patent that year form a fourth group. The table below reports each portfolio's average monthly return over the following year, and its alpha after adjusting for the Fama-French five factors (Fama and French 2015) and momentum. All t-statistics are Newey and West (1987) t-statistics.
+
+```{r tab-pat, results='asis'}
+show_pt(pt_pat, "Monthly returns of portfolios sorted on patent efficiency")
+```
+
+The value-weighted high-minus-low portfolio earned `r sprintf("%.2f", hml_pat$mean[2])`% per month (t = `r sprintf("%.2f", hml_pat$mean_t[2])`), which is `r sig(hml_pat$mean_p[2])`. After adjusting for the Fama-French five factors and momentum, its alpha is `r sprintf("%.2f", hml_pat$alpha[2])`% per month (t = `r sprintf("%.2f", hml_pat$alpha_t[2])`). The equal-weighted spread is `r sprintf("%.2f", hml_pat$mean[1])`% (t = `r sprintf("%.2f", hml_pat$mean_t[1])`).
+
+This result does not replicate the positive relationship between innovative efficiency and future returns reported by Hirshleifer, Hsu and Li (2013): the high-minus-low spread is small, negative and not statistically significant, both before and after risk adjustment. The equal-weighted and value-weighted spreads are similar in size (`r sprintf("%.2f", hml_pat$mean[1])`% and `r sprintf("%.2f", hml_pat$mean[2])`% per month), so giving more weight to small or large firms does not change this conclusion.
+
+```{r tab-cite, results='asis'}
+show_pt(pt_cite, "Monthly returns of portfolios sorted on citation efficiency")
+```
+
+Sorting instead on patent quality (citation efficiency, table above), the value-weighted high-minus-low spread is `r sprintf("%.2f", hml_cite$mean[2])`% per month (t = `r sprintf("%.2f", hml_cite$mean_t[2])`), `r sig(hml_cite$mean_p[2])`, with an alpha of `r sprintf("%.2f", hml_cite$alpha[2])`% (t = `r sprintf("%.2f", hml_cite$alpha_t[2])`).
+
+```{r fig-ret-bar, fig.height=3.2, fig.cap="Average monthly return of tercile portfolios, equal-weighted (EW) and value-weighted (VW)"}
+bind_rows(pr_pat  %>% mutate(measure = "Patent efficiency"),
+          pr_cite %>% mutate(measure = "Citation efficiency")) %>%
+  filter(g %in% c("Low", "Mid", "High")) %>%
+  pivot_longer(c(ew, vw), names_to = "weighting") %>%
+  group_by(measure, g, weighting) %>%
+  summarise(avg = mean(value), .groups = "drop") %>%
+  mutate(g = factor(g, levels = c("Low", "Mid", "High")),
+         weighting = factor(weighting, levels = c("ew", "vw"),
+                            labels = c("Equal-weighted", "Value-weighted"))) %>%
+  ggplot(aes(g, avg, fill = weighting)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = sprintf("%.2f", avg)), position = position_dodge(width = 0.9),
+            vjust = -0.3, size = 2.8) +
+  scale_fill_manual(values = c("#3B6EA8", "#E0A030")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  facet_wrap(~ measure) +
+  labs(x = "Tercile", y = "Average monthly return (%)", fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+The bars show the average monthly return of the Low, Mid and High terciles, with one panel for each innovation measure and one colour for each weighting scheme. The numbers on the bars are the Mean columns of the two tables above. Within a panel, a pattern that rises from Low to High would suggest that firms with higher efficiency earn higher returns; a flat or irregular pattern would not. The value-weighted High-minus-Low difference is `r sprintf("%.2f", hml_pat$mean[2])`% per month for patent efficiency and `r sprintf("%.2f", hml_cite$mean[2])`% for citation efficiency. The figure only summarises the portfolio means: whether the differences are statistically significant is shown by the t-statistics in the tables.
+
+```{r cum-prep, include=FALSE}
+cum_end <- pr_pat %>%
+  arrange(g, ym) %>%
+  group_by(g) %>%
+  mutate(value = cumprod(1 + vw / 100)) %>%
+  slice_tail(n = 1) %>%
+  ungroup()
+ce <- function(grp) sprintf("%.2f", cum_end$value[cum_end$g == grp])
+```
+
+```{r fig-cum, fig.cap="Growth of \\$1 invested in July 2012 in value-weighted portfolios sorted on patent efficiency"}
+pr_pat %>%
+  arrange(g, ym) %>%
+  group_by(g) %>%
+  mutate(value = cumprod(1 + vw / 100)) %>%
+  ungroup() %>%
+  mutate(g = factor(g, levels = c("High", "Mid", "Low", "No new patents"))) %>%
+  ggplot(aes(ym, value, colour = g)) +
+  geom_line(linewidth = 0.7) +
+  scale_colour_manual(values = c("#1B4F8A", "#7FA7D3", "#E0A030", "grey55")) +
+  labs(x = NULL, y = "Value of $1", colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Each line shows how $1 invested in July 2012 would have grown if it were put into one value-weighted portfolio and re-invested every month. A line that ends higher means a higher cumulative return, and the gap between lines shows how the portfolios diverged over time. At the end of the sample, $1 has grown to `r ce("High")` in the High portfolio, `r ce("Mid")` in Mid, `r ce("Low")` in Low and `r ce("No new patents")` in the group with no new patents. This figure shows the path of returns that lies behind the average returns in the tables, and it checks that the results are not driven by only a few months.
+
+## Firm-level regressions (H1 and H2)
+
+Portfolio sorts look at one measure at a time. To test patent quantity and quality together, and control for other known return predictors, we run Fama-MacBeth (1973) regressions. Each month we regress stock returns on the innovation measures and controls across firms, then average the monthly coefficients. The t-statistic comes from the month-to-month variation of those coefficients.
+
+$$Ret_{i,m} = a_m + b_{1,m}\,\log(1+PatEff_{i}) + b_{2,m}\,\log(1+CiteEff_{i}) + c_m' Controls_{i} + e_{i,m}$$
+
+```{r fm}
+reg_data <- hold %>%
+  filter(!is.na(pat_eff)) %>%               # firms with R&D capital
+  group_by(form_year) %>%
+  mutate(across(c(pat_eff, cite_eff, bm, mom, roa, lev, ag, rd_at), ~ WIN(.x))) %>%
+  ungroup() %>%
+  mutate(ret = 100 * ret_adj,
+         log_pat  = log(1 + pat_eff),
+         log_cite = log(1 + coalesce(cite_eff, 0)),
+         size = log(me_june), lbm = log(bm))
+
+fama_macbeth <- function(d, formula) {
+  coefs <- d %>%
+    group_by(ym) %>%
+    filter(n() > 30) %>%                       # need enough firms in a month
+    group_modify(~ as_tibble(t(coef(lm(formula, data = .x))))) %>%
+    ungroup()
+  coefs %>% select(-ym) %>%
+    pivot_longer(everything(), names_to = "term") %>%
+    group_by(term) %>%
+    summarise(est = mean(value, na.rm = TRUE),
+              t = mean(value, na.rm = TRUE) / (sd(value, na.rm = TRUE) / sqrt(sum(!is.na(value)))),
+              months = sum(!is.na(value)), .groups = "drop")
+}
+f1 <- ret ~ log_pat + size + lbm + mom
+f2 <- ret ~ log_cite + size + lbm + mom
+f3 <- ret ~ log_pat + log_cite + size + lbm + mom + rd_at + roa + lev + ag
+fm <- list(`(1)` = fama_macbeth(reg_data, f1), `(2)` = fama_macbeth(reg_data, f2),
+           `(3)` = fama_macbeth(reg_data, f3))
+
+stars <- function(t) ifelse(abs(t) > 2.58, "***", ifelse(abs(t) > 1.96, "**", ifelse(abs(t) > 1.65, "*", "")))
+labels <- c(log_pat = "log(1 + Patent efficiency)", log_cite = "log(1 + Citation efficiency)",
+            size = "Size", lbm = "log Book-to-market", mom = "Momentum", rd_at = "R&D / assets",
+            roa = "ROA", lev = "Leverage", ag = "Asset growth", `(Intercept)` = "Intercept")
+reg_table <- function(models) {
+  # two rows per variable: the coefficient (with stars), then its t-statistic
+  bind_rows(models, .id = "model") %>%
+    filter(months > 0) %>%
+    mutate(coef = paste0(sprintf("%.3f", est), stars(t)),
+           tstat = paste0("(", sprintf("%.2f", t), ")")) %>%
+    pivot_longer(c(coef, tstat), names_to = "row") %>%
+    select(model, term, row, value) %>%
+    pivot_wider(names_from = model, values_from = value, values_fill = "") %>%
+    mutate(order = match(term, names(labels)),
+           term = ifelse(row == "coef", labels[term], "")) %>%
+    arrange(order, row) %>% select(-order, -row) %>%
+    rename(` ` = term)
+}
+fm3 <- fm[["(3)"]]
+get_fm <- function(tab, v, what) {
+  x <- tab[[what]][tab$term == v]
+  if (length(x) == 0) NA_real_ else x
+}
+```
+
+```{r tab-fm}
+reg_table(fm) %>%
+  kable(booktabs = TRUE, linesep = "", align = "lccc",
+        caption = "Fama-MacBeth regressions of monthly returns (%) on innovation") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9) %>%
+  footnote(general = paste0("Average of up to ", max(fm3$months), " monthly cross-sectional regressions; t-statistics in parentheses. *, **, *** = significant at 10%, 5%, 1%. Ratios winsorised at 1%/99% each year."),
+           threeparttable = TRUE)
+```
+
+In Model 1, the average monthly coefficient on log patent efficiency is positive but not significant (`r sprintf("%.3f", get_fm(fm[["(1)"]], "log_pat", "est"))`, t = `r sprintf("%.2f", get_fm(fm[["(1)"]], "log_pat", "t"))`). After controlling for firm size, book-to-market and momentum, we do not find sufficient evidence to support H1.
+
+In Model 2, citation efficiency is not significantly associated with subsequent returns after controlling for size, book-to-market and momentum (coefficient = `r sprintf("%.3f", get_fm(fm[["(2)"]], "log_cite", "est"))`, t = `r sprintf("%.2f", get_fm(fm[["(2)"]], "log_cite", "t"))`).
+
+In the full model (3), the coefficient on patent efficiency is `r sprintf("%.3f", get_fm(fm3, "log_pat", "est"))` (t = `r sprintf("%.2f", get_fm(fm3, "log_pat", "t"))`) and the coefficient on citation efficiency is `r sprintf("%.3f", get_fm(fm3, "log_cite", "est"))` (t = `r sprintf("%.2f", get_fm(fm3, "log_cite", "t"))`). After controlling for patent efficiency and other firm characteristics, we do not find sufficient evidence that citation efficiency predicts future stock returns. Hence Model 3 does not support H2.
+
+The patent-efficiency coefficient is estimated over 108 months and the citation-efficiency coefficient is estimated over 96 months, because the citation measure has no cross-sectional variation in the first holding year.
+
+## Is it mispricing? (H3)
+
+If the market fully prices innovation, a firm's innovation may predict its future profits, but those profits should already be in today's price and should not lead to higher future returns. We check two things: whether innovation predicts next year's profitability, and whether the return effect differs between small and big firms (split at the NYSE median), since small firms receive less investor attention.
+
+```{r roa-test}
+roa_data <- panel %>%
+  filter(!is.na(pat_eff), !is.na(roa_next)) %>%
+  group_by(form_year) %>%
+  mutate(across(c(pat_eff, cite_eff, roa, roa_next, lev, ag, rd_at, bm), ~ WIN(.x))) %>%
+  ungroup() %>%
+  mutate(log_pat = log(1 + pat_eff), log_cite = log(1 + coalesce(cite_eff, 0)),
+         size = log(me_june), lbm = log(bm))
+m_roa <- lm(100 * roa_next ~ log_pat + log_cite + roa + size + lbm + rd_at + lev + ag + factor(form_year),
+            data = roa_data)
+ct_roa <- coeftest(m_roa, vcov = vcovCL(m_roa, cluster = ~ gvkey))
+
+reg_data <- reg_data %>% mutate(big = ifelse(size_cls == "Big", "Big", "Small"))
+size_fm <- lapply(split(reg_data, reg_data$big), fama_macbeth, formula = f3)
+```
+
+```{r tab-h3}
+# Shows "coef*** (t)"; shows "n/a" if a variable could not be estimated
+# (R drops a variable that never changes, e.g. if no firm had citations)
+cell <- function(est, t, d = 3) {
+  if (length(est) == 0 || is.na(est)) return("n/a")
+  paste0(sprintf(paste0("%.", d, "f"), est), stars(t), " (", sprintf("%.2f", t), ")")
+}
+roa_get <- function(v, col) if (v %in% rownames(ct_roa)) ct_roa[v, col] else NA
+tibble(
+  ` ` = c("log(1 + Patent efficiency)", "log(1 + Citation efficiency)"),
+  `Next-year ROA (%)` = sapply(c("log_pat", "log_cite"), function(v) cell(roa_get(v, 1), roa_get(v, 3), 2)),
+  `Returns: small firms` = sapply(c("log_pat", "log_cite"), function(v)
+    cell(get_fm(size_fm$Small, v, "est"), get_fm(size_fm$Small, v, "t"))),
+  `Returns: big firms` = sapply(c("log_pat", "log_cite"), function(v)
+    cell(get_fm(size_fm$Big, v, "est"), get_fm(size_fm$Big, v, "t")))
+) %>%
+  kable(booktabs = TRUE, linesep = "", align = "lccc",
+        caption = "Mispricing tests: future profitability and the size split") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9) %>%
+  footnote(general = "Column 1: pooled regression of next fiscal year's ROA (%) on innovation, current ROA and controls, with year fixed effects and firm-clustered t-statistics. Columns 2-3: Fama-MacBeth model (3) estimated separately for firms below and above the NYSE median market value.",
+           threeparttable = TRUE)
+```
+
+Neither patent efficiency nor citation efficiency significantly predicts next-year ROA (t = `r sprintf("%.2f", roa_get("log_pat", 3))` and `r sprintf("%.2f", roa_get("log_cite", 3))`, respectively). In the return regressions, both innovation coefficients are positive for small firms while they are both negative for large firms. However, none of the four coefficients is statistically significant, and the separate regressions do not directly test whether the coefficients differ by firm size. Therefore, Table 11 provides limited support for H3. Because innovation predicts neither next-year profitability nor subsequent returns, we do not find the pattern expected under investor underreaction, in which innovation would predict both. This does not by itself show that prices are efficient, because our tests may have limited power.
+
+\needspace{12\baselineskip}
+
+## Robustness
+
+```{r robust}
+spread_of <- function(d, grp = "pat_grp", wt = "vw") {
+  port_ret(d, grp) %>% select(ym, g, r = all_of(wt)) %>%
+    pivot_wider(names_from = g, values_from = r) %>%
+    transmute(ym, r = High - Low) %>% filter(!is.na(r))
+}
+add_rob <- function(name, sp) {
+  m <- nw_mean(sp$r); a <- nw_alpha(sp)
+  tibble(Test = name, Months = nrow(sp), Mean = fmt_t(m["est"], m["t"]), Alpha = fmt_t(a["est"], a["t"]))
+}
+# Alternative scaling: patents per $ billion of total assets instead of R&D capital
+hold_pa <- hold %>%
+  mutate(pa = ifelse(n_patents > 0, n_patents / (at / 1000), NA)) %>%
+  group_by(form_year) %>%
+  mutate(pa_grp = ifelse(is.na(pa), NA, tercile(pa))) %>% ungroup()
+# Re-form terciles inside a sub-sample, so each test has equal-sized groups
+resort <- function(d) d %>% group_by(form_year) %>%
+  mutate(pat_grp = ifelse(n_patents > 0 & !is.na(pat_eff),
+                          tercile(ifelse(n_patents > 0, pat_eff, NA)), NA)) %>% ungroup()
+rob_tbl <- bind_rows(
+  add_rob("Baseline (value-weighted)", spread_of(hold)),
+  add_rob("Equal-weighted", spread_of(hold, wt = "ew")),
+  add_rob("Excluding micro-caps (below NYSE 20th pct.)", spread_of(resort(hold %>% filter(size_cls != "Micro")))),
+  add_rob("Excluding stocks priced below $5", spread_of(resort(hold %>% filter(abs(prc_june) >= 5)))),
+  add_rob("Formed 2012-2016", spread_of(hold %>% filter(form_year <= 2016))),
+  add_rob("Formed 2017-2020", spread_of(hold %>% filter(form_year >= 2017))),
+  add_rob("Patents scaled by total assets", spread_of(hold_pa, "pa_grp"))
+)
+rob_tbl %>%
+  kable(booktabs = TRUE, linesep = "", align = "lrrr",
+        caption = "Robustness: High minus Low patent-efficiency portfolio, monthly % (t-statistic)") %>%
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+# How we used R
+
+The analysis runs in two R files. `01-download-wrds.R` connects to the WRDS PostgreSQL server with `DBI` and `RPostgres`, and uses `dbplyr` so that the heavy work runs on the WRDS server: it counts millions of patents and citations per firm and year, and keeps only the Compustat and CRSP records of patenting firms. Only these summaries are downloaded. Each table is saved as an `.rds` file (for R) and a `.csv` file (for inspection). This report reads the saved files, so it knits without a WRDS connection and gives the same results every time.
+
+Inside the report we used `dplyr` and `tidyr` to clean and merge the data sources, `lubridate` to align fiscal years, grant dates and return months, and `ggplot2` for figures. We use ggplot2 with forcats to order industries by their values, facets to compare measures side by side, logarithmic axes for the skewed efficiency ratios, hexagonal bins for overlapping points, and a fixed random seed (set.seed(10)) so that the sampled points in the box plot are reproducible. Portfolio returns use `group_by()` and `summarise()` by month and group. Newey-West and clustered standard errors come from `sandwich` and `lmtest`. The Fama-MacBeth regressions use `group_modify()` to fit one `lm()` per month. Tables are built with `knitr::kable()` and `kableExtra`.
+
+The hardest part was timing. Every merge had to use only information available at the June formation date: the CRSP–Compustat link valid on that date, accounting data at least six months old, citations counted only up to the formation year, and firms entering the sample only after their first patent.
+
+# Conclusion
+
+**Summary of findings.** This report examines whether patent-based innovation is associated with subsequent stock returns, and whether citation-based patent impact adds information beyond simple patent counts. Using WRDS US Patents data for 2011–2019 merged with Compustat and CRSP, we construct patent-efficiency and citation-efficiency measures and relate them to future returns through portfolio sorts and Fama-MacBeth regressions. Portfolios sorted on patent efficiency show no clear return spread: the value-weighted high-minus-low portfolio earns `r sprintf("%.2f", hml_pat$mean[2])`% per month (t = `r sprintf("%.2f", hml_pat$mean_t[2])`), which is `r sig(hml_pat$mean_p[2])`. Citation efficiency gives a different picture in the value-weighted sort. The high-minus-low spread is `r sprintf("%.2f", hml_cite$mean[2])`% per month (t = `r sprintf("%.2f", hml_cite$mean_t[2])`), which is `r sig(hml_cite$mean_p[2])`, and its alpha after the Fama-French five factors and momentum is `r sprintf("%.2f", hml_cite$alpha[2])`% (t = `r sprintf("%.2f", hml_cite$alpha_t[2])`). This result is not robust across methods. The equal-weighted citation spread is `r sprintf("%.2f", hml_cite$mean[1])`% (t = `r sprintf("%.2f", hml_cite$mean_t[1])`), which is `r sig(hml_cite$mean_p[1])`, and in the Fama-MacBeth regressions that control for size, book-to-market, momentum and other firm characteristics, neither measure has a statistically significant coefficient. Our tests do not show why the value-weighted sort and the firm-level regressions differ.
+
+**Interpretation.** The evidence does not support H1: firms with higher patent efficiency do not earn significantly higher returns. H2 receives only partial support, because the citation-efficiency spread appears in the value-weighted portfolio sort but not in the equal-weighted sort or the regressions. For H3, innovation does not significantly predict next-year ROA, and the return coefficients are not statistically significant for either small or large firms, so support for a mispricing explanation is limited. Overall, the evidence is mixed. Citation efficiency may contain information that patent counts miss, but we do not find a return premium that holds across weighting schemes and specifications. All results are observed associations. They do not show that innovation causes higher or lower returns, and they do not establish that stock prices are mispriced.
+
+**Limitations.** Several limitations qualify these conclusions. First, the patent data cover only 2011–2019, so the sample period is short, and the citation measure is built from short citation histories, especially in the early years, when patents have had little time to accumulate citations. As a result, the citation-efficiency regressions use fewer months than the patent-efficiency regressions, and our robustness checks cover only the patent-efficiency sort. Second, patents are linked to firms through WRDS's name matching between patent assignees and Compustat, which can miss subsidiaries, name changes and mergers, and so introduce measurement error. Third, patents are only one output of innovation: many firms, particularly in software and services, innovate without patenting, so firms with few patents are not necessarily non-innovative. Finally, the sample is limited to firms that can be matched across all three databases, so the results may not generalize to firms outside it.
+
+# References {-}
+
+Cohen, L., Diether, K., & Malloy, C. (2013). Misvaluing innovation. *Review of Financial Studies*, 26(3), 635–666.
+
+Fama, E. F., & French, K. R. (1993). Common risk factors in the returns on stocks and bonds. *Journal of Financial Economics*, 33(1), 3–56.
+
+Fama, E. F., & French, K. R. (2015). A five-factor asset pricing model. *Journal of Financial Economics*, 116(1), 1–22.
+
+Fama, E. F., & MacBeth, J. D. (1973). Risk, return, and equilibrium: Empirical tests. *Journal of Political Economy*, 81(3), 607–636.
+
+French, K. R. (2026). *Data Library*. Tuck School of Business, Dartmouth College. https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html
+
+Hall, B. H., Jaffe, A., & Trajtenberg, M. (2005). Market value and patent citations. *RAND Journal of Economics*, 36(1), 16–38.
+
+Hirshleifer, D., Hsu, P.-H., & Li, D. (2013). Innovative efficiency and stock returns. *Journal of Financial Economics*, 107(3), 632–654.
+
+Kogan, L., Papanikolaou, D., Seru, A., & Stoffman, N. (2017). Technological innovation, resource allocation, and growth. *Quarterly Journal of Economics*, 132(2), 665–712.
+
+Newey, W. K., & West, K. D. (1987). A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix. *Econometrica*, 55(3), 703–708.
+
+Shumway, T. (1997). The delisting bias in CRSP data. *Journal of Finance*, 52(1), 327–340.
+
+Wharton Research Data Services. (2026). *CRSP Monthly Stock File; Compustat North America Fundamentals Annual; CRSP/Compustat Merged Database; WRDS US Patents*. Retrieved from https://wrds-www.wharton.upenn.edu
